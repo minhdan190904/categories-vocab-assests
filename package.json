@@ -1,0 +1,20 @@
+{
+  "name": "vocab-json-tool",
+  "version": "1.0.0",
+  "description": "Tool to classify vocabulary JSON files into category JSON files using Gemini",
+  "main": "index.js",
+  "type": "module",
+  "scripts": {
+    "export:categories": "node scripts/export-categories.mjs",
+    "test": "echo \"No test specified\""
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@google/genai": "^1.52.0",
+    "dotenv": "^17.4.2",
+    "zod": "^4.4.3",
+    "zod-to-json-schema": "^3.25.2"
+  }
+}
