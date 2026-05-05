@@ -11,6 +11,7 @@ const OUTPUT_DIR = path.resolve("output/categories");
 const MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash-lite";
 const BATCH_SIZE = Number(process.env.BATCH_SIZE || 50);
 const REQUEST_DELAY_MS = Number(process.env.REQUEST_DELAY_MS || 5000);
+const MAX_RETRIES = Number(process.env.MAX_RETRIES || 5);
 
 if (!process.env.GEMINI_API_KEY) {
   throw new Error("Missing GEMINI_API_KEY in .env");
@@ -21,26 +22,29 @@ const ai = new GoogleGenAI({
 });
 
 const CATEGORIES = [
-  "Daily",
-  "People",
-  "Family",
-  "Home",
-  "Food",
-  "Travel",
-  "Transport",
-  "Education",
-  "Work",
-  "Business",
-  "Technology",
-  "Science",
-  "Nature",
-  "Environment",
-  "Health",
-  "Sports",
-  "Culture",
+  "Daily",       // 0
+  "People",      // 1
+  "Family",      // 2
+  "Home",        // 3
+  "Food",        // 4
+  "Travel",      // 5
+  "Transport",   // 6
+  "Education",   // 7
+  "Work",        // 8
+  "Business",    // 9
+  "Technology",  // 10
+  "Science",     // 11
+  "Nature",      // 12
+  "Environment", // 13
+  "Health",      // 14
+  "Sports",      // 15
+  "Culture",     // 16
+  "Society",     // 17
 ];
 
-const SPECIAL_CATEGORY = "Grammar";
+const LEVELS = ["A1", "A2", "B1", "B2", "C1", "C2"];
+
+const SPECIAL_CATEGORY = "Uncategorized";
 
 const INDEX_CATEGORY = Object.fromEntries(
   CATEGORIES.map((name, index) => [index, name])
@@ -109,44 +113,6 @@ const FUNCTION_WORDS = new Set([
   "their",
 ]);
 
-const CATEGORY_BATCH_JSON_SCHEMA = {
-  type: "object",
-  properties: {
-    results: {
-      type: "array",
-      items: {
-        type: "object",
-        properties: {
-          id: {
-            type: "integer",
-            description: "Same id from input.",
-          },
-          word: {
-            type: "string",
-            description: "Same word from input.",
-          },
-          category_index: {
-            type: "integer",
-            minimum: -1,
-            maximum: CATEGORIES.length - 1,
-            description: "Category index from -1 to 16.",
-          },
-          confidence: {
-            type: "number",
-            minimum: 0,
-            maximum: 1,
-            description: "Confidence score from 0 to 1.",
-          },
-        },
-        required: ["id", "word", "category_index", "confidence"],
-        additionalProperties: false,
-      },
-    },
-  },
-  required: ["results"],
-  additionalProperties: false,
-};
-
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -164,6 +130,10 @@ function trimText(value, maxLength = 220) {
 function getCategoryName(categoryIndex) {
   if (categoryIndex === -1) return SPECIAL_CATEGORY;
   return INDEX_CATEGORY[categoryIndex] || SPECIAL_CATEGORY;
+}
+
+function getSafeLevel(level) {
+  return LEVELS.includes(level) ? level : "A1";
 }
 
 function itemKey(item) {
@@ -192,6 +162,7 @@ function classifyByRule(entry) {
     return {
       category_index: -1,
       category_name: SPECIAL_CATEGORY,
+      level: "A1",
       confidence: 0.99,
       source: "rule",
     };
@@ -220,7 +191,7 @@ function compactEntry(entry, id) {
     id,
     word: entry.word || "",
     pos: entry.pos || "",
-    level: entry.level || null,
+    current_level: entry.level || null,
     definitions,
     examples,
   };
@@ -230,22 +201,52 @@ function buildPrompt(compactEntries) {
   return `
 You are classifying English vocabulary for an English learning app.
 
+Return ONLY valid JSON. No markdown. No explanation.
+
+Required JSON shape:
+{
+  "results": [
+    {
+      "id": 0,
+      "word": "example",
+      "category_index": 0,
+      "level": "A1",
+      "confidence": 0.9
+    }
+  ]
+}
+
 Your task:
-Classify each word into exactly ONE category.
+Classify each word into exactly ONE category and estimate its CEFR level.
 
 Categories:
--1: Grammar / function word / no useful topic category
+-1: Uncategorized / grammar word / function word / no clear topic category
 ${CATEGORIES.map((name, index) => `${index}: ${name}`).join("\n")}
+
+CEFR levels:
+A1: very basic beginner words
+A2: elementary everyday words
+B1: intermediate common life, school, work words
+B2: upper-intermediate abstract or specialized words
+C1: advanced formal, academic, or specialized words
+C2: very advanced, rare, highly specialized words
 
 Rules:
 1. Return exactly one result for each input item.
 2. Keep the same id and word.
-3. category_index must be exactly one integer from -1 to ${CATEGORIES.length - 1}.
-4. Use -1 for articles, determiners, pronouns, prepositions, conjunctions, auxiliary verbs, modal verbs, and other function words.
-5. If a word could belong to multiple categories, choose the most common and useful learning context.
-6. Daily is for common everyday content words, not grammar/function words.
-7. Do not create new categories.
-8. Return only valid JSON matching the provided schema.
+3. Do not skip any input item.
+4. Do not duplicate ids.
+5. The output results array must contain every input id exactly once.
+6. Sort results by id in ascending order.
+7. category_index must be exactly one integer from -1 to ${CATEGORIES.length - 1}.
+8. level must be exactly one of: A1, A2, B1, B2, C1, C2.
+9. confidence must be a number from 0 to 1.
+10. Use -1 for articles, determiners, pronouns, prepositions, conjunctions, auxiliary verbs, modal verbs, function words, and words that do not clearly belong to any listed category.
+11. Function words and very basic words are usually A1.
+12. If a word could belong to multiple categories, choose the most common and useful learning context.
+13. Daily is for common everyday content words, not grammar/function words.
+14. Estimate level using the word, part of speech, definitions, and examples.
+15. Do not create new categories.
 
 Category guidance:
 - Daily: common everyday actions, time, routines, general life words
@@ -264,20 +265,25 @@ Category guidance:
 - Environment: pollution, climate, recycle, waste, planet
 - Health: doctor, body, illness, medicine, exercise
 - Sports: football, game, match, coach, athlete
-- Culture: art, music, history, language, festival, society
+- Culture: art, music, history, language, festival
+- Society: government, law, crime, policy, authority, public, community, social systems
 
 Examples:
-- "a" -> -1
-- "the" -> -1
-- "apple" -> 4
-- "restaurant" -> 4
-- "football" -> 15
-- "computer" -> 10
-- "doctor" -> 14
-- "pollution" -> 13
-- "painting" -> 16
-- "student" -> 7
-- "company" -> 9
+- "a" -> category_index=-1, level=A1
+- "the" -> category_index=-1, level=A1
+- "very" -> category_index=-1, level=A1
+- "apple" -> category_index=4, level=A1
+- "restaurant" -> category_index=4, level=A1
+- "football" -> category_index=15, level=A1
+- "computer" -> category_index=10, level=A1
+- "doctor" -> category_index=14, level=A1
+- "pollution" -> category_index=13, level=B1
+- "painting" -> category_index=16, level=A2
+- "student" -> category_index=7, level=A1
+- "company" -> category_index=9, level=A2
+- "authority" -> category_index=17, level=B2
+- "government" -> category_index=17, level=B1
+- "law" -> category_index=17, level=A2
 
 Input:
 ${JSON.stringify(compactEntries, null, 2)}
@@ -291,6 +297,30 @@ function normalizeGeminiText(text) {
     .replace(/^```/i, "")
     .replace(/```$/i, "")
     .trim();
+}
+
+function extractJsonText(text) {
+  const normalized = normalizeGeminiText(text);
+
+  if (normalized.startsWith("{") || normalized.startsWith("[")) {
+    return normalized;
+  }
+
+  const firstObject = normalized.indexOf("{");
+  const lastObject = normalized.lastIndexOf("}");
+
+  if (firstObject !== -1 && lastObject !== -1 && lastObject > firstObject) {
+    return normalized.slice(firstObject, lastObject + 1);
+  }
+
+  const firstArray = normalized.indexOf("[");
+  const lastArray = normalized.lastIndexOf("]");
+
+  if (firstArray !== -1 && lastArray !== -1 && lastArray > firstArray) {
+    return normalized.slice(firstArray, lastArray + 1);
+  }
+
+  return normalized;
 }
 
 function parseRetryDelayMs(error) {
@@ -341,16 +371,23 @@ function validateResults(results, batch) {
     );
   }
 
-  const validIds = new Set(batch.map((item) => item.id));
+  const expectedIds = new Set(batch.map((item) => item.id));
+  const seenIds = new Set();
 
   for (const result of results) {
     if (!Number.isInteger(result.id)) {
       throw new Error(`Invalid result id: ${JSON.stringify(result)}`);
     }
 
-    if (!validIds.has(result.id)) {
+    if (!expectedIds.has(result.id)) {
       throw new Error(`Gemini returned unknown id: ${result.id}`);
     }
+
+    if (seenIds.has(result.id)) {
+      throw new Error(`Gemini returned duplicate id: ${result.id}`);
+    }
+
+    seenIds.add(result.id);
 
     if (
       !Number.isInteger(result.category_index) ||
@@ -360,12 +397,32 @@ function validateResults(results, batch) {
       throw new Error(`Invalid category_index for id=${result.id}`);
     }
 
+    if (!LEVELS.includes(result.level)) {
+      throw new Error(
+        `Invalid level for id=${result.id}, word=${result.word}: ${result.level}`
+      );
+    }
+
     if (typeof result.confidence !== "number") {
       result.confidence = 0.7;
     }
+
+    if (result.confidence < 0) result.confidence = 0;
+    if (result.confidence > 1) result.confidence = 1;
   }
 
-  return results;
+  const missingIds = [...expectedIds].filter((id) => !seenIds.has(id));
+
+  if (missingIds.length > 0) {
+    const missingWords = batch
+      .filter((item) => missingIds.includes(item.id))
+      .map((item) => `${item.id}:${item.entry.word}`)
+      .join(", ");
+
+    throw new Error(`Gemini missing result(s): ${missingWords}`);
+  }
+
+  return results.sort((a, b) => a.id - b.id);
 }
 
 async function classifyBatchWithGemini(batch) {
@@ -378,34 +435,31 @@ async function classifyBatchWithGemini(batch) {
     config: {
       temperature: 0,
       responseMimeType: "application/json",
-      responseJsonSchema: CATEGORY_BATCH_JSON_SCHEMA,
     },
   });
 
-  const text = normalizeGeminiText(response.text);
+  const text = extractJsonText(response.text);
 
   if (!text) {
     throw new Error("Gemini returned empty response");
   }
 
-  const parsed = JSON.parse(text);
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    throw new Error(`Invalid JSON from Gemini: ${error.message}`);
+  }
+
   const results = Array.isArray(parsed) ? parsed : parsed.results;
   const actualCount = Array.isArray(results) ? results.length : 0;
 
-  console.log(
-    `[Gemini] Received ${actualCount} items (expected ${batch.length})`
-  );
-
-  if (actualCount !== batch.length) {
-    console.warn(
-      `[Gemini] Item count mismatch. expected=${batch.length}, actual=${actualCount}`
-    );
-  }
+  console.log(`[Gemini] Received ${actualCount} items (expected ${batch.length})`);
 
   return validateResults(results, batch);
 }
 
-async function classifyBatchWithRetry(batch, maxRetries = 5) {
+async function classifyBatchWithRetry(batch, maxRetries = MAX_RETRIES) {
   let lastError;
 
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
@@ -431,7 +485,7 @@ async function classifyBatchWithRetry(batch, maxRetries = 5) {
         : 3000 * attempt;
 
       console.warn(
-        `Batch failed. Attempt ${attempt}/${maxRetries}. RateLimit=${quotaOrRateLimit}. Wait ${Math.round(
+        `Batch invalid/failed. Retrying SAME batch. Attempt ${attempt}/${maxRetries}. RateLimit=${quotaOrRateLimit}. Wait ${Math.round(
           waitMs / 1000
         )}s. Error: ${error.message}`
       );
@@ -443,16 +497,6 @@ async function classifyBatchWithRetry(batch, maxRetries = 5) {
   }
 
   throw lastError;
-}
-
-function chunkArray(array, size) {
-  const chunks = [];
-
-  for (let i = 0; i < array.length; i += size) {
-    chunks.push(array.slice(i, i + size));
-  }
-
-  return chunks;
 }
 
 async function loadAllVocabulary() {
@@ -502,9 +546,11 @@ function createEmptyCategoryBuckets() {
 
 function createEmptyState() {
   return {
-    version: 1,
+    version: 4,
     model: MODEL,
     batch_size: BATCH_SIZE,
+    categories: CATEGORIES,
+    special_category: SPECIAL_CATEGORY,
     created_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
     processed: {},
@@ -528,12 +574,38 @@ async function loadState() {
     state.failed_batches = [];
   }
 
+  state.version = 4;
+  state.model = MODEL;
+  state.batch_size = BATCH_SIZE;
+  state.categories = CATEGORIES;
+  state.special_category = SPECIAL_CATEGORY;
+
   return state;
 }
 
 async function saveState(state) {
   state.updated_at = new Date().toISOString();
   await writeJson(path.join(OUTPUT_DIR, "classification_state.json"), state);
+}
+
+function isProcessedComplete(record) {
+  return (
+    record &&
+    Number.isInteger(record.category_index) &&
+    record.category_index >= -1 &&
+    record.category_index <= CATEGORIES.length - 1 &&
+    LEVELS.includes(record.level)
+  );
+}
+
+function entryWithLevel(entry, level) {
+  const { word, level: oldLevel, ...rest } = entry;
+
+  return {
+    word: word || "",
+    level: getSafeLevel(level || oldLevel),
+    ...rest,
+  };
 }
 
 function rebuildBucketsFromState(allItems, state) {
@@ -543,10 +615,10 @@ function rebuildBucketsFromState(allItems, state) {
     const key = itemKey(item);
     const record = state.processed[key];
 
-    if (!record) continue;
+    if (!isProcessedComplete(record)) continue;
 
     const categoryName = getCategoryName(record.category_index);
-    buckets[categoryName].push(item.entry);
+    buckets[categoryName].push(entryWithLevel(item.entry, record.level));
   }
 
   return buckets;
@@ -570,14 +642,11 @@ async function saveBucketsSnapshot(allItems, state, batchInfo = null) {
   }
 
   const totalWords = allItems.length;
-  const totalProcessed = Object.keys(state.processed).length;
+  const totalProcessed = Object.values(state.processed).filter(isProcessedComplete).length;
 
   await writeJson(path.join(OUTPUT_DIR, "category_map.json"), categoryMap);
   await writeJson(path.join(OUTPUT_DIR, "summary.json"), summary);
-  await writeJson(
-    path.join(OUTPUT_DIR, "failed_batches.json"),
-    state.failed_batches
-  );
+  await writeJson(path.join(OUTPUT_DIR, "failed_batches.json"), state.failed_batches);
 
   await writeJson(path.join(OUTPUT_DIR, "progress.json"), {
     model: MODEL,
@@ -604,8 +673,8 @@ function markProcessed(state, item, result, source) {
     word: item.entry.word || "",
     category_index: result.category_index,
     category_name: getCategoryName(result.category_index),
-    confidence:
-      typeof result.confidence === "number" ? result.confidence : 0.7,
+    level: getSafeLevel(result.level),
+    confidence: typeof result.confidence === "number" ? result.confidence : 0.7,
     source,
     processed_at: new Date().toISOString(),
   };
@@ -617,23 +686,14 @@ async function markRuleClassifications(allItems, state) {
   for (const item of allItems) {
     const key = itemKey(item);
 
-    if (state.processed[key]) {
+    if (isProcessedComplete(state.processed[key])) {
       continue;
     }
 
     const ruleResult = classifyByRule(item.entry);
 
     if (ruleResult) {
-      markProcessed(
-        state,
-        item,
-        {
-          category_index: ruleResult.category_index,
-          confidence: ruleResult.confidence,
-        },
-        "rule"
-      );
-
+      markProcessed(state, item, ruleResult, "rule");
       count++;
     }
   }
@@ -647,7 +707,7 @@ function getRemainingAiItems(allItems, state) {
   for (const item of allItems) {
     const key = itemKey(item);
 
-    if (state.processed[key]) {
+    if (isProcessedComplete(state.processed[key])) {
       continue;
     }
 
@@ -684,34 +744,31 @@ async function main() {
   console.log("Output:", OUTPUT_DIR);
   console.log("Model:", MODEL);
   console.log("Batch size:", BATCH_SIZE);
+  console.log("Max retries:", MAX_RETRIES);
 
   await fs.mkdir(OUTPUT_DIR, { recursive: true });
 
   const allItems = await loadAllVocabulary();
   const state = await loadState();
 
+  const completeCount = Object.values(state.processed).filter(isProcessedComplete).length;
+
   console.log(`\nTotal loaded words: ${allItems.length}`);
-  console.log(`Already processed from state: ${Object.keys(state.processed).length}`);
+  console.log(`Already complete from state: ${completeCount}`);
+  console.log("Old records without level will be reprocessed automatically.");
 
   const ruleCount = await markRuleClassifications(allItems, state);
 
   if (ruleCount > 0) {
     console.log(`Rule classified now: ${ruleCount}`);
-
-    await saveState(state);
-    await saveBucketsSnapshot(allItems, state, {
-      status: "after_rule_classification",
-    });
-
-    console.log("Saved JSON after rule classification");
-  } else {
-    await saveState(state);
-    await saveBucketsSnapshot(allItems, state, {
-      status: "startup_snapshot",
-    });
-
-    console.log("Startup JSON snapshot saved");
   }
+
+  await saveState(state);
+  await saveBucketsSnapshot(allItems, state, {
+    status: "startup_or_after_rule_classification",
+  });
+
+  console.log("Saved JSON snapshot before Gemini batches");
 
   let remainingItems = getRemainingAiItems(allItems, state);
   let totalBatches = Math.ceil(remainingItems.length / BATCH_SIZE);
@@ -722,7 +779,6 @@ async function main() {
 
   while (remainingItems.length > 0) {
     const batchNumber = completedAiBatchesThisRun + 1;
-
     const rawBatch = remainingItems.slice(0, BATCH_SIZE);
 
     const batch = rawBatch.map((item, index) => ({
@@ -731,7 +787,9 @@ async function main() {
     }));
 
     console.log(
-      `Gemini batch ${batchNumber}/${totalBatches}, size=${batch.length}, processed=${Object.keys(state.processed).length}/${allItems.length}`
+      `Gemini batch ${batchNumber}/${totalBatches}, size=${batch.length}, complete=${Object.values(
+        state.processed
+      ).filter(isProcessedComplete).length}/${allItems.length}`
     );
 
     try {
@@ -766,7 +824,7 @@ async function main() {
         completedAiBatchesThisRun + Math.ceil(remainingItems.length / BATCH_SIZE)
       );
     } catch (error) {
-      console.error(`Batch stopped/failed: ${error.message}`);
+      console.error(`Batch stopped/failed after retries: ${error.message}`);
 
       await appendFailedBatch(state, batch, error, batchNumber, totalBatches);
       await saveState(state);
@@ -779,9 +837,10 @@ async function main() {
       });
 
       console.log("\nProgress saved safely.");
+      console.log("This failed batch was NOT marked as processed.");
       console.log("Change GEMINI_API_KEY in .env or wait for quota reset.");
       console.log("Then run again: npm run export:categories");
-      console.log("The next run will skip already processed words.");
+      console.log("The next run will retry the failed / incomplete batch.");
 
       process.exit(1);
     }
